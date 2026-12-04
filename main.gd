@@ -1,8 +1,8 @@
 extends Node3D
 
-# DRIVE TVER — небольшой 3D-прототип вождения по городу.
-const ROAD_LENGTH := 260.0
+# DRIVE TVER — мобильный 3D-прототип городского вождения.
 const CAR_SPEED_MAX := 34.0
+const SPEED_LIMIT := 50.0
 var speed := 0.0
 var fines := 0
 var money := 5000
@@ -12,16 +12,25 @@ var car: Node3D
 var camera: Camera3D
 var hud: Label
 var light_label: Label
+var notice_label: Label
 var traffic_cars: Array[Node3D] = []
-var previous_z := 0.0
 var fined_this_red := false
 var steering := 0.0
+var gas_pressed := false
+var brake_pressed := false
+var left_pressed := false
+var right_pressed := false
+var speeding_timer := 0.0
+var collision_cooldown := 0.0
+var lamps: Array[MeshInstance3D] = []
+var notice_timer := 0.0
 
 func _ready() -> void:
     _build_world()
     _build_car()
     _build_ui()
     _spawn_traffic()
+    _set_signal_lamps()
     _update_hud()
 
 func _build_world() -> void:
@@ -42,7 +51,7 @@ func _build_world() -> void:
     for z in range(-245, 20, 12):
         _box("LaneMark", Vector3(0, 0.035, float(z)), Vector3(0.16, 0.025, 5.0), Color(0.92, 0.9, 0.72))
 
-    # Простые городские дома по обеим сторонам дороги.
+    # Условная городская застройка вдоль улицы.
     for i in range(22):
         var z := -float(i) * 11.0
         var h := 7.0 + float((i * 7) % 8)
@@ -51,17 +60,28 @@ func _build_world() -> void:
         _box("Building", Vector3(-11.0, h / 2.0, z), Vector3(w, h, 7.0), c)
         _box("Building", Vector3(11.0, h / 2.0, z - 5.0), Vector3(w, h + 2.0, 7.0), c)
 
-    # Перекрёсток и стоп-линия.
     _box("CrossRoad", Vector3(0, 0.015, -65), Vector3(18, 0.03, 14), Color(0.16, 0.17, 0.18))
     _box("StopLine", Vector3(0, 0.06, -57), Vector3(11.5, 0.035, 0.35), Color.WHITE)
     _make_traffic_light()
+    _box("SpeedSignPole", Vector3(-6.0, 1.7, -34), Vector3(0.12, 3.4, 0.12), Color(0.2, 0.2, 0.2))
+    _box("SpeedSign", Vector3(-6.0, 3.0, -34), Vector3(0.9, 0.9, 0.12), Color.WHITE)
 
 func _make_traffic_light() -> void:
     _box("SignalPole", Vector3(7.0, 3.0, -59), Vector3(0.18, 6.0, 0.18), Color(0.12, 0.12, 0.12))
     _box("SignalHousing", Vector3(7.0, 5.6, -59), Vector3(0.8, 2.1, 0.55), Color(0.08, 0.08, 0.08))
-    _sphere("GreenLamp", Vector3(7.0, 6.25, -58.68), 0.22, Color.GREEN)
-    _sphere("YellowLamp", Vector3(7.0, 5.6, -58.68), 0.22, Color.YELLOW)
-    _sphere("RedLamp", Vector3(7.0, 4.95, -58.68), 0.22, Color.RED)
+    lamps.append(_sphere("GreenLamp", Vector3(7.0, 6.25, -58.68), 0.22, Color(0.08, 0.22, 0.08)))
+    lamps.append(_sphere("YellowLamp", Vector3(7.0, 5.6, -58.68), 0.22, Color(0.22, 0.18, 0.04)))
+    lamps.append(_sphere("RedLamp", Vector3(7.0, 4.95, -58.68), 0.22, Color(0.22, 0.04, 0.04)))
+
+func _set_signal_lamps() -> void:
+    var colors := [Color(0.1, 1.0, 0.18), Color(1.0, 0.78, 0.05), Color(1.0, 0.08, 0.05)]
+    for i in range(lamps.size()):
+        var mat := StandardMaterial3D.new()
+        mat.albedo_color = colors[i] if i == traffic_light_state else colors[i] * 0.18
+        mat.emission_enabled = i == traffic_light_state
+        mat.emission = colors[i] if i == traffic_light_state else Color.BLACK
+        mat.emission_energy_multiplier = 1.5
+        lamps[i].material_override = mat
 
 func _build_car() -> void:
     car = Node3D.new()
@@ -94,18 +114,49 @@ func _build_ui() -> void:
     hud.position = Vector2(22, 18)
     hud.add_theme_font_size_override("font_size", 25)
     hud.add_theme_color_override("font_color", Color.WHITE)
+    hud.add_theme_color_override("font_shadow_color", Color.BLACK)
+    hud.add_theme_constant_override("shadow_offset_x", 2)
+    hud.add_theme_constant_override("shadow_offset_y", 2)
     layer.add_child(hud)
+
     light_label = Label.new()
     light_label.position = Vector2(22, 112)
     light_label.add_theme_font_size_override("font_size", 24)
     light_label.add_theme_color_override("font_color", Color.WHITE)
     layer.add_child(light_label)
-    var help := Label.new()
-    help.text = "Управление: W/↑ — газ   S/↓ — тормоз   A/D или ←/→ — руль"
-    help.position = Vector2(22, 665)
-    help.add_theme_font_size_override("font_size", 17)
-    help.add_theme_color_override("font_color", Color.WHITE)
-    layer.add_child(help)
+
+    notice_label = Label.new()
+    notice_label.position = Vector2(22, 165)
+    notice_label.add_theme_font_size_override("font_size", 22)
+    notice_label.add_theme_color_override("font_color", Color.YELLOW)
+    layer.add_child(notice_label)
+
+    _add_hold_button(layer, "◀", Vector2(28, 545), Vector2(105, 105), "left")
+    _add_hold_button(layer, "▶", Vector2(145, 545), Vector2(105, 105), "right")
+    _add_hold_button(layer, "ГАЗ", Vector2(1080, 520), Vector2(150, 90), "gas")
+    _add_hold_button(layer, "ТОРМОЗ", Vector2(1080, 620), Vector2(150, 75), "brake")
+
+func _add_hold_button(layer: CanvasLayer, caption: String, pos: Vector2, button_size: Vector2, action: String) -> void:
+    var b := Button.new()
+    b.text = caption
+    b.position = pos
+    b.size = button_size
+    b.add_theme_font_size_override("font_size", 25)
+    b.modulate = Color(1, 1, 1, 0.88)
+    layer.add_child(b)
+    b.button_down.connect(func(): _set_control(action, true))
+    b.button_up.connect(func(): _set_control(action, false))
+    b.mouse_exited.connect(func():
+        if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+            _set_control(action, false)
+    )
+
+func _set_control(action: String, pressed: bool) -> void:
+    match action:
+        "gas": gas_pressed = pressed
+        "brake": brake_pressed = pressed
+        "left": left_pressed = pressed
+        "right": right_pressed = pressed
 
 func _physics_process(delta: float) -> void:
     _read_controls(delta)
@@ -114,31 +165,45 @@ func _physics_process(delta: float) -> void:
         light_timer = 0.0
         traffic_light_state = (traffic_light_state + 1) % 3
         fined_this_red = false
+        _set_signal_lamps()
+
     var old_z := car.position.z
     car.position.z -= speed * delta
     car.position.x = clampf(car.position.x + steering * 5.0 * delta, -4.2, 4.2)
     car.rotation.y = lerpf(car.rotation.y, -steering * 0.12, delta * 5.0)
 
-    # Штраф за пересечение стоп-линии на красный сигнал.
     if traffic_light_state == 2 and not fined_this_red and old_z > -57.0 and car.position.z <= -57.0:
-        fines += 1
-        money -= 1000
+        _give_fine("Проезд на красный: штраф 1 000 ₽", 1000)
         fined_this_red = true
-        _update_hud()
 
-    # Движение встречных/попутных машин по простому циклу.
     for other in traffic_cars:
         other.position.z += (5.0 + speed * 0.18) * delta
         if other.position.z > car.position.z + 35.0:
             other.position.z = car.position.z - 190.0 - randf() * 40.0
-        if other.position.distance_to(car.position) < 2.3:
-            speed = minf(speed, 0.0)
+        if other.position.distance_to(car.position) < 2.5 and collision_cooldown <= 0.0:
+            speed = 0.0
+            collision_cooldown = 2.0
+            _give_fine("Столкновение: штраф 500 ₽", 500)
+
+    collision_cooldown = maxf(0.0, collision_cooldown - delta)
+    if speed * 3.6 > SPEED_LIMIT:
+        speeding_timer += delta
+        if speeding_timer >= 2.0:
+            speeding_timer = 0.0
+            _give_fine("Превышение скорости: штраф 500 ₽", 500)
+    else:
+        speeding_timer = 0.0
+
+    if notice_timer > 0.0:
+        notice_timer -= delta
+        if notice_timer <= 0.0:
+            notice_label.text = ""
     _update_hud()
 
 func _read_controls(delta: float) -> void:
-    var accelerating := Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP)
-    var braking := Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN)
-    steering = float(Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT)) - float(Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT))
+    var accelerating := gas_pressed or Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP)
+    var braking := brake_pressed or Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN)
+    steering = float(right_pressed or Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT)) - float(left_pressed or Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT))
     if accelerating:
         speed = minf(speed + 12.0 * delta, CAR_SPEED_MAX)
     elif braking:
@@ -146,10 +211,16 @@ func _read_controls(delta: float) -> void:
     else:
         speed = move_toward(speed, 0.0, 3.0 * delta)
 
+func _give_fine(reason: String, amount: int) -> void:
+    fines += 1
+    money -= amount
+    notice_label.text = reason
+    notice_timer = 3.0
+
 func _update_hud() -> void:
     if hud == null:
         return
-    hud.text = "DRIVE TVER\nСкорость: %d км/ч\nБаланс: %d ₽   Штрафы: %d" % [roundi(speed * 3.6), money, fines]
+    hud.text = "DRIVE TVER\nСкорость: %d км/ч\nБаланс: %d ₽   Штрафы: %d\nЛимит: %d км/ч" % [roundi(speed * 3.6), money, fines, int(SPEED_LIMIT)]
     var states := ["ЗЕЛЁНЫЙ", "ЖЁЛТЫЙ", "КРАСНЫЙ"]
     light_label.text = "Светофор: " + states[traffic_light_state]
 
@@ -180,7 +251,7 @@ func _box_child(parent: Node3D, n: String, pos: Vector3, size: Vector3, color: C
     mesh.material_override = _material(color)
     parent.add_child(mesh)
 
-func _sphere(n: String, pos: Vector3, radius: float, color: Color) -> void:
+func _sphere(n: String, pos: Vector3, radius: float, color: Color) -> MeshInstance3D:
     var mesh := MeshInstance3D.new()
     mesh.name = n
     mesh.position = pos
@@ -190,6 +261,7 @@ func _sphere(n: String, pos: Vector3, radius: float, color: Color) -> void:
     mesh.mesh = shape
     mesh.material_override = _material(color)
     add_child(mesh)
+    return mesh
 
 func _cylinder_child(parent: Node3D, pos: Vector3, radius: float, height: float, color: Color) -> void:
     var mesh := MeshInstance3D.new()
