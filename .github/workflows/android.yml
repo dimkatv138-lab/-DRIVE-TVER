@@ -9,6 +9,7 @@ on:
       - '**.tscn'
       - '**.godot'
       - 'export_presets.cfg'
+      - 'README.md'
       - '.github/workflows/android.yml'
 
 permissions:
